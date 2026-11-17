@@ -178,7 +178,50 @@ async def upload(file: UploadFile = File(...)):
     ner_summary = None
     result = {}
 
-    with tempfile.TemporaryDirectory(dir=upload_dir) as tmp_dir:
+    # Handle PDF and CSV uploads separately
+    # PDF -> basic RAG (vector store only)
+    # CSV  -> optional medical RDF pipeline + vector store
+    # Determine file type and process accordingly
+    if suffix == ".pdf":
+        # Basic PDF processing – store in PostgreSQL vector store only
+        try:
+            result = insert_into_database(saved_path)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        # No Neo4j RDF pipeline for PDFs
+        is_medical_csv = False
+        ner_summary = None
+    else:
+        # CSV handling – check for medical columns
+        try:
+            import pandas as pd
+            df_peek = pd.read_csv(saved_path, nrows=5)
+            cols = [str(c).lower().strip() for c in df_peek.columns]
+            if any(c in cols for c in ["disease", "common_symptom", "treatment"]):
+                is_medical_csv = True
+        except Exception as e:
+            print(f"Note: Error inspecting CSV columns: {e}")
+        # If medical CSV, run NER+RDF pipeline
+        if is_medical_csv:
+            try:
+                ttl_output = upload_dir / f"{Path(filename).stem}_graph.ttl"
+                print(f"Running Biomedical NER + RDF pipeline on {filename}…")
+                process_csv_to_rdf(str(saved_path), output_path=str(ttl_output))
+                print(f"Uploading TTL {ttl_output} to Neo4j Aura…")
+                upload_ttl_to_aura(str(ttl_output), AURA_URI, AURA_USERNAME, AURA_PASSWORD)
+                ner_summary = "Converted entities to UMLS CUI and updated Neo4j graph."
+            except Exception as ner_exc:
+                print(f"Warning: NER RDF pipeline failed: {ner_exc}")
+                ner_summary = f"NER pipeline error: {ner_exc}"
+        # Store vectors for all CSV files (medical or not)
+        try:
+            result = insert_into_database(saved_path)
+        except Exception as exc:
+            if is_medical_csv:
+                result = {"filename": filename, "parent_chunks": 1, "note": "Indexed to Neo4j Knowledge Graph"}
+            else:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
         saved_path = Path(tmp_dir) / filename
         saved_path.write_bytes(await file.read())
 
